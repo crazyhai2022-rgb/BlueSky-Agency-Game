@@ -1,0 +1,101 @@
+-- Security and behaviour tests. Any failed assertion aborts with an error.
+\set ON_ERROR_STOP 1
+create or replace function public.t_expect_fail(q text) returns void language plpgsql as $$
+begin begin execute q; exception when others then return; end; raise exception 'SHOULD HAVE FAILED: %', q; end $$;
+grant execute on function public.t_expect_fail(text) to anon, authenticated, service_role;
+create or replace function public.t_assert(ok boolean, label text) returns text language plpgsql as $$
+begin if ok is not true then raise exception 'ASSERT FAILED: %', label; end if; return label; end $$;
+grant execute on function public.t_assert(boolean,text) to anon, authenticated, service_role;
+insert into auth.users(id) values ('11111111-1111-1111-1111-111111111111'),('22222222-2222-2222-2222-222222222222'),('33333333-3333-3333-3333-333333333333');
+set role service_role;
+select public.svc_create_profile('11111111-1111-1111-1111-111111111111','alice','+91','9000000001',false);
+select public.svc_create_profile('22222222-2222-2222-2222-222222222222','boss','+91','9000000002',false);
+select public.svc_create_profile('33333333-3333-3333-3333-333333333333','helper','+91','9000000003',false);
+select public.t_expect_fail($q$select public.svc_create_profile(gen_random_uuid(),'alice','+91','9000000009',false)$q$);
+select public.t_assert((select user_id from public.svc_find_login('9000000001')) = 'alice', 'ok find by mobile');
+select public.t_assert(public.svc_rate_limit('k',1,60) and not public.svc_rate_limit('k',1,60), 'ok rate limit');
+select public.svc_otp_create('+919000000001','signup','h',300);
+select public.t_assert(not public.svc_otp_verify('+919000000001','signup','x') and public.svc_otp_verify('+919000000001','signup','h') and not public.svc_otp_verify('+919000000001','signup','h'), 'ok otp');
+reset role;
+select public.bootstrap_super_admin('boss');
+-- anonymous
+set role anon;
+select public.t_assert(count(*) = 9, 'ok anon settings') from public.site_settings;
+select public.t_expect_fail('select * from public.profiles');
+select public.t_expect_fail('select public.live_state(''spin'')');
+select public.t_expect_fail('select public.bootstrap_super_admin(''alice'')');
+select public.t_expect_fail('select * from private.round_seeds');
+reset role;
+-- ordinary user
+set role authenticated; set request.jwt.claim.sub = '11111111-1111-1111-1111-111111111111';
+select public.t_assert(count(*) = 1, 'ok own profile only') from public.profiles;
+select public.t_expect_fail('update public.profiles set points = 99999');
+select public.t_expect_fail('update public.profiles set status = ''active''');
+select public.t_expect_fail('insert into public.user_roles values (auth.uid(), ''super_admin'')');
+select public.t_expect_fail('select public.admin_set_role(auth.uid(), ''super_admin'')');
+select public.t_expect_fail('select public.admin_adjust_points(auth.uid(), 100, ''free'')');
+select public.t_expect_fail('select public.admin_dashboard()');
+select public.t_expect_fail('select public.svc_get_api_secret(gen_random_uuid())');
+select public.t_expect_fail('select public.bootstrap_super_admin(''alice'')');
+select public.t_expect_fail('select private.add_points(auth.uid(), 100, ''game'', ''x'')');
+select public.t_expect_fail('select * from private.round_seeds');
+select public.t_expect_fail('insert into public.game_rounds(game_id,round_no,starts_at,ends_at,config,seed_hash) select id,999,now(),now()+interval ''1 min'',''{}'',''x'' from public.games limit 1');
+select public.t_expect_fail('insert into public.notifications(title) values (''spam'')');
+update public.site_settings set value = '{}' where key = 'points';
+select public.t_assert(value ? 'enabled', 'ok settings protected') from public.site_settings where key = 'points';
+update public.profiles set language = 'hi';
+select public.live_state('spin') -> 'current' ? 'server_seed' as seed_leaked, public.live_state('dragon-tiger') -> 'current' ->> 'round_no' as dt_round;
+select public.make_pick((public.live_state('spin')->'current'->>'id')::bigint, '7') where (public.live_state('spin')->'current'->>'ends_at')::timestamptz > clock_timestamp() + interval '6 s';
+select public.teen_patti_deal('teen-patti') ->> 'hand_id' as hand \gset
+select public.teen_patti_show(:'hand'::uuid, 2) ->> 'outcome' as tp;
+select public.t_expect_fail(format('select public.teen_patti_show(%L::uuid)', :'hand'));
+select public.record_casual_result('ludo','win') as casual1, public.record_casual_result('ludo','win') as casual2;
+select public.create_ticket('Help','Please') as ticket;
+select jsonb_pretty(public.my_context() - 'profile') as ctx;
+reset role; reset request.jwt.claim.sub;
+-- force rounds to end, then publish
+alter table public.game_rounds disable trigger t_protect;
+update public.game_rounds set starts_at = starts_at - interval '1 hour', ends_at = ends_at - interval '1 hour' where published_at is null;
+alter table public.game_rounds enable trigger t_protect;
+set role authenticated; set request.jwt.claim.sub = '11111111-1111-1111-1111-111111111111';
+select jsonb_array_length(public.live_state('spin')->'history') as published;
+reset role;
+select public.t_assert(encode(extensions.digest(convert_to(server_seed,'UTF8'),'sha256'),'hex') = seed_hash, 'ok commit-reveal') from public.game_rounds where published_at is not null;
+select public.t_expect_fail('update public.game_rounds set result = ''{}'' where published_at is not null');
+select public.t_expect_fail('delete from public.game_rounds where published_at is not null');
+select public.t_assert(private.tp_score(0,12,11) > private.tp_score(0,14,28) and private.tp_score(0,14,28) > private.tp_score(12,24,36) and private.tp_score(0,13,26) > private.tp_score(0,12,11), 'ok ranking');
+-- support staff and super admin
+set role authenticated; set request.jwt.claim.sub = '22222222-2222-2222-2222-222222222222';
+select public.admin_set_role('33333333-3333-3333-3333-333333333333','support');
+select public.t_expect_fail('select public.admin_set_role(auth.uid(), null)');
+select public.admin_adjust_points('11111111-1111-1111-1111-111111111111', 25, 'goodwill') as adj;
+select (public.admin_dashboard()->>'total_users') as users;
+select k, jsonb_array_length(public.admin_report(k, current_date - 1, current_date)) from unnest(array['registrations','activity','history','points','admin','errors','login_logs','admin_logs','config_logs','activity_logs','api_logs','error_logs']) k;
+update public.games set name = 'Lucky Spin' where slug = 'spin';
+insert into public.game_drafts(game_id, data) select id, '{"name":"Super Spin","config":{"round_seconds":45,"segments":["A","B","C"]}}' from public.games where slug = 'spin';
+select public.admin_publish_game(id) from public.games where slug = 'spin';
+select public.t_assert(name = 'Super Spin', 'ok publish game') from public.games where slug='spin';
+select public.admin_publish_legal('about');
+insert into public.game_skins(game_id, name) select id, 'Night' from public.games where slug='ludo';
+update public.game_skins set name = 'Night 2';
+select public.t_assert(count(*) = 1, 'ok skin history') from public.game_skin_history;
+select public.t_expect_fail('update public.games set active_skin_id = (select id from public.game_skins limit 1) where slug = ''spin''');
+insert into public.api_configs(name, base_url) values ('t','https://example.com');
+select public.t_expect_fail('update public.api_configs set key_last4 = ''abcd''');
+set request.jwt.claim.sub = '33333333-3333-3333-3333-333333333333';
+select public.t_expect_fail('select public.admin_set_user_status(''11111111-1111-1111-1111-111111111111'',''suspended'')');
+select public.t_expect_fail('select public.admin_adjust_points(''33333333-3333-3333-3333-333333333333'', 5, ''mine'')');
+update public.support_tickets set status = 'closed', reply = 'done';
+select public.t_assert(count(*) = 0, 'ok support cannot read secrets/config') from public.api_configs;
+set request.jwt.claim.sub = '22222222-2222-2222-2222-222222222222';
+select public.admin_set_user_status('11111111-1111-1111-1111-111111111111','suspended');
+set request.jwt.claim.sub = '11111111-1111-1111-1111-111111111111';
+select public.t_expect_fail('select public.live_state(''dragon-tiger'')');
+select public.t_expect_fail('select public.teen_patti_deal(''teen-patti'')');
+select public.t_assert(count(*) = 0, 'ok suspended hidden rounds') from public.game_rounds;
+reset role; reset request.jwt.claim.sub;
+set role service_role;
+select public.svc_set_api_secret(id, 'sk_test_1234567890') from public.api_configs;
+select public.t_assert(public.svc_get_api_secret(id) = 'sk_test_1234567890' and key_last4 = '7890', 'ok vault') from public.api_configs;
+reset role;
+select 'ALL DB TESTS PASSED' as result;
