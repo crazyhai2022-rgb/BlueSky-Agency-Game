@@ -18,6 +18,6 @@ git -C "$tree" rm -rfq --ignore-unmatch .
 cp -R dist/. "$tree"/
 git -C "$tree" add -A
 if git -C "$tree" diff --cached --quiet; then echo "Nothing new to publish."; exit 0; fi
-git -C "$tree" commit -qm "Build from $src"
+git -C "$tree" commit -qm "Build from $src" ${RELEASE_TRAILER:+-m "$RELEASE_TRAILER"}
 git -C "$tree" push origin HEAD:refs/heads/hostinger
 echo "Published to the hostinger branch."
