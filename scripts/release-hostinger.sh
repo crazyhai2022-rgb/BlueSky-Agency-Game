@@ -7,7 +7,7 @@ npm run build
 src=$(git rev-parse --short HEAD)
 tree=$(mktemp -d)
 trap 'git worktree remove --force "$tree" 2>/dev/null; git branch -qD hostinger-build 2>/dev/null; true' EXIT
-git fetch origin hostinger 2>/dev/null || true
+git fetch origin +refs/heads/hostinger:refs/remotes/origin/hostinger 2>/dev/null || true
 if git rev-parse --verify -q origin/hostinger >/dev/null; then
   git worktree add --detach "$tree" origin/hostinger
 else
